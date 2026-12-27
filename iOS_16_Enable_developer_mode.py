@@ -8,7 +8,6 @@ Automates enabling iOS Developer Mode using pymobiledevice3.
 import json
 import os
 import re
-import shutil
 import socket
 import subprocess
 import sys
@@ -20,6 +19,9 @@ LIST_TIMEOUT = 60
 STATUS_TIMEOUT = 120
 # pymobiledevice3 waits up to 3 minutes for the device to come back after the restart.
 ENABLE_TIMEOUT = 300
+REVEAL_TIMEOUT = 30
+# Limit for all result checks together.
+RESULT_TIMEOUT = 60
 # Match the complete message: a traceback of another error can also contain "passcode set".
 PASSCODE_ERROR = re.compile(r"cannot enable developer.mode\b.*\bpasscode\b", re.IGNORECASE)
 ANSI_COLOR = re.compile(r"\x1b\[[0-9;]*m")
@@ -38,12 +40,7 @@ else:
 def check_itunes_drivers() -> bool:
     """
     Checks if Apple Mobile Device / iTunes drivers are installed on Windows.
-    Returns True if found, False otherwise. On non-Windows platforms, returns True.
     """
-    if sys.platform != "win32":
-        # Native drivers/libusb are used on macOS/Linux
-        return True
-
     # 1. Check if Apple's device service answers. The Microsoft Store apps run it
     # as a normal process, without the Windows service or the registry keys below.
     try:
@@ -54,9 +51,10 @@ def check_itunes_drivers() -> bool:
 
     # 2. Check if the Apple Mobile Device Service is running
     try:
-        # sc.exe is standard on all Windows versions
+        # Use the full path, because Windows also searches the current folder for programs.
+        sc_path = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "sc.exe")
         result = subprocess.run(
-            ["sc.exe", "query", "Apple Mobile Device Service"],
+            [sc_path, "query", "Apple Mobile Device Service"],
             capture_output=True,
             text=True,
             check=False
@@ -92,8 +90,14 @@ def find_pymobiledevice3() -> list:
         import pymobiledevice3  # noqa: F401
         return [sys.executable, "-m", "pymobiledevice3"]
     except ImportError:
-        executable = shutil.which("pymobiledevice3")
-        return [executable] if executable else []
+        # shutil.which also searches relative PATH entries and, on Windows, the current
+        # folder. Those can contain an untrusted file.
+        name = "pymobiledevice3.exe" if sys.platform == "win32" else "pymobiledevice3"
+        for folder in os.environ.get("PATH", "").split(os.pathsep):
+            executable = os.path.join(folder, name)
+            if os.path.isabs(folder) and os.path.isfile(executable) and os.access(executable, os.X_OK):
+                return [executable]
+        return []
 
 
 def clean_message(line: str) -> str:
@@ -104,18 +108,21 @@ def clean_message(line: str) -> str:
     return "" if line.startswith("Run again with -v") else line
 
 
-def run_pymobiledevice3(tool: list, args: list, timeout: int, live: bool = False) -> subprocess.CompletedProcess:
+def run_pymobiledevice3(tool: list, args: list, timeout: float, live: bool = False) -> subprocess.CompletedProcess:
     """
     Runs one pymobiledevice3 command once and returns its result, whatever its exit code.
     With live=True its messages are also shown while it runs.
     Raises subprocess.TimeoutExpired if it does not finish in time.
     """
     # Without UTF-8, device names outside the Windows code page break the JSON output.
-    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    # "python -m" also loads modules from the current folder, which can contain untrusted files.
+    # PYTHONSAFEPATH stops that from Python 3.11 on, and cwd covers older versions.
+    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONSAFEPATH="1")
     command = tool + args
     process = subprocess.Popen(
         command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        encoding="utf-8", errors="replace", env=env
+        encoding="utf-8", errors="replace", env=env,
+        cwd=os.path.dirname(sys.executable) or None
     )
     messages = []
 
@@ -136,14 +143,19 @@ def run_pymobiledevice3(tool: list, args: list, timeout: int, live: bool = False
     for reader in readers:
         reader.start()
     try:
-        process.wait(timeout=timeout)
+        # On Windows, Ctrl+C cannot interrupt one long wait.
+        deadline = time.monotonic() + timeout
+        while process.poll() is None:
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(command, timeout)
+            time.sleep(0.1)
     finally:
         if process.poll() is None:
             process.kill()
             process.wait()
         for reader in readers:
             reader.join(timeout=5)
-    return subprocess.CompletedProcess(command, process.returncode, "".join(output), "\n".join(messages))
+    return subprocess.CompletedProcess(command, process.returncode, ANSI_COLOR.sub("", "".join(output)), "\n".join(messages))
 
 
 def prompt_user(message: str) -> str:
@@ -191,12 +203,12 @@ def list_connected_devices(tool: list) -> list:
     return devices
 
 
-def get_developer_mode_status(tool: list, udid: str, live: bool = False):
+def get_developer_mode_status(tool: list, udid: str, timeout: float = STATUS_TIMEOUT, live: bool = False):
     """
     Returns True or False, or None if the device did not report its Developer Mode status.
     """
     try:
-        result = run_pymobiledevice3(tool, ["amfi", "developer-mode-status", "--udid", udid], STATUS_TIMEOUT, live)
+        result = run_pymobiledevice3(tool, ["amfi", "developer-mode-status", "--udid", udid], timeout, live)
     except subprocess.TimeoutExpired:
         return None
     return {"true": True, "false": False}.get(result.stdout.strip().lower())
@@ -206,11 +218,13 @@ def wait_for_developer_mode(tool: list, udid: str) -> bool:
     """
     Checks the status a few times, because the device can still be starting its services.
     """
-    for attempt in range(5):
-        if attempt:
-            time.sleep(2)
-        if get_developer_mode_status(tool, udid):
+    deadline = time.monotonic() + RESULT_TIMEOUT
+    for _ in range(5):
+        if get_developer_mode_status(tool, udid, max(deadline - time.monotonic(), 1)):
             return True
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(2)
     return False
 
 
@@ -237,12 +251,14 @@ def enable_developer_mode(tool: list, udid: str) -> int:
         print()
         print("[-] iOS does not let a computer turn on Developer Mode while a passcode is set.")
         print("    You do not need to remove the passcode. Turn it on in Settings instead:")
+        print_settings_steps()
+        # This makes the setting visible. If it fails, the last step below still helps.
         try:
-            run_pymobiledevice3(tool, ["amfi", "reveal-developer-mode", "--udid", udid], STATUS_TIMEOUT)
+            run_pymobiledevice3(tool, ["amfi", "reveal-developer-mode", "--udid", udid], REVEAL_TIMEOUT)
         except subprocess.TimeoutExpired:
             pass
-        print_settings_steps()
         print("    If Developer Mode is not in the list, close Settings and open it again.")
+        print("    If it is still missing, install an app with a tool such as Sideloadly or AltStore.")
         return 1
 
     print("[*] Checking the result...")
@@ -269,26 +285,28 @@ def main() -> int:
     print()
 
     # Step 1: Check Windows Drivers
-    print("[*] Checking Apple/iTunes USB drivers...")
-    if not check_itunes_drivers():
-        print("[-] WARNING: Apple Mobile Device Support drivers were not detected.")
-        print("    Please ensure iTunes or the 'Apple Devices' app is installed")
-        print("    so that iOS devices can be detected over USB.")
-        print()
-        choice = prompt_user("Do you want to attempt to proceed anyway? (y/N): ").lower()
-        if choice != 'y':
-            print("[*] Exiting.")
-            sys.exit(1)
-    else:
-        print("[+] Apple/iTunes drivers detected.")
+    if sys.platform == "win32":
+        print("[*] Checking Apple/iTunes USB drivers...")
+        if not check_itunes_drivers():
+            print("[-] WARNING: Apple Mobile Device Support drivers were not detected.")
+            print("    Install iTunes or the 'Apple Devices' app, open it, and run this tool again.")
+            print()
+            choice = prompt_user("Do you want to attempt to proceed anyway? (y/N): ").lower()
+            if choice != 'y':
+                print("[*] Exiting.")
+                sys.exit(1)
+        else:
+            print("[+] Apple/iTunes drivers detected.")
 
     # Step 2: Check pymobiledevice3 installation
     print("[*] Checking for pymobiledevice3...")
     tool = find_pymobiledevice3()
     if not tool:
         print("[-] ERROR: pymobiledevice3 was not found on your system.", file=sys.stderr)
-        print("    Please install it using your Python package manager:", file=sys.stderr)
-        print("    python -m pip install -U pymobiledevice3", file=sys.stderr)
+        print("    Install it with one of these commands:", file=sys.stderr)
+        print("    Windows: python -m pip install -U pymobiledevice3", file=sys.stderr)
+        print("    Linux:   pipx install pymobiledevice3", file=sys.stderr)
+        print("    On Linux, if it is already installed, run 'pipx ensurepath' and open a new terminal.", file=sys.stderr)
         print()
         sys.exit(1)
     else:
@@ -303,7 +321,10 @@ def main() -> int:
         print(f"    {e}", file=sys.stderr)
         print("    Unlock the device, disconnect other iOS devices, and try again.", file=sys.stderr)
         if sys.platform == "win32":
-            print("    On Windows, also make sure that iTunes or 'Apple Devices' is running.", file=sys.stderr)
+            print("    If this does not help, open iTunes or 'Apple Devices', or restart the PC.", file=sys.stderr)
+        else:
+            print("    On Linux, also make sure that usbmuxd is installed.", file=sys.stderr)
+        print("    An old pymobiledevice3 can also cause this. Update it if the error stays.", file=sys.stderr)
         return 1
 
     if not devices:
@@ -380,7 +401,7 @@ def main() -> int:
     status = get_developer_mode_status(tool, udid, live=True)
     if status is None:
         print("[-] ERROR: Could not read the Developer Mode status.", file=sys.stderr)
-        print("    Unlock the device, tap Trust if it asks, and try again.", file=sys.stderr)
+        print("    Disconnect the device and connect it again. Unlock it, tap Trust, and try again.", file=sys.stderr)
         return 1
     if status:
         print("[+] Developer Mode is already on. Nothing to do.")
@@ -391,6 +412,7 @@ def main() -> int:
     print("[!] Turning on Developer Mode restarts your device and reduces its security.")
     print("    Use it only if you need to run apps that you develop or sideload.")
     print("    After the restart, this tool confirms the 'Turn On Developer Mode?' prompt for you.")
+    print("    If the device has a passcode, it does not restart. You then get the steps for Settings.")
     print()
     confirm = prompt_user("Do you want to turn on Developer Mode? (y/N): ").lower()
     if confirm != 'y':
