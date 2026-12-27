@@ -4,29 +4,29 @@ A simple Python utility to enable Developer Mode on connected iOS 16 devices usi
 
 ## Supported iOS Versions
 
-- **iOS 16**: **Fully Supported**. The script can programmatically trigger Developer Mode enabling and reboot the device over USB.
+- **iOS 16**: **Supported**. The script turns on Developer Mode over USB and restarts the device. If the device has a passcode, iOS does not allow this from a computer. The script then shows the setting on the device and tells you how to turn it on there. You do not need to remove the passcode.
 - **iOS 15 and lower**: **Not Required**. Developer Mode was introduced in iOS 16. Local developer-signed apps run natively without it.
-- **iOS 17 and later**: **Not Supported**. Apple blocked programmatic activation of Developer Mode on iOS 17+. Devices running iOS 17+ must be enabled manually on-device or revealed by sideloading an app using signing utilities (e.g., Sideloadly, AltStore, or 3uTools on Windows).
+- **iOS 17 and later**: **Not Supported** by this script. Turn on Developer Mode on the device in **Settings** > **Privacy & Security** > **Developer Mode**. If it is not in the list, first install an app with a signing utility such as Sideloadly or AltStore.
 
 ## Prerequisites
 
 Before running the script, make sure you have the following installed on your machine:
 
-1. **Python 3**: Verify by running `python --version`.
+1. **Python 3.9 or later**: Verify by running `python --version`.
 2. **iTunes / Apple Devices Drivers (Windows only)**:
    - For the tool to detect and communicate with your iOS device over USB, you must have Apple's USB drivers installed.
    - You can install these by downloading and installing **iTunes** (via the Microsoft Store or Apple website) or the **Apple Devices** app.
-   - Ensure the `Apple Mobile Device Service` is running.
+   - If the script cannot read the device, open iTunes or Apple Devices and try again.
 3. **USB Connection**:
    - Connect your iPhone/iPad to your computer via USB.
    - Unlock your device and tap **"Trust This Computer"** (entering your passcode if prompted).
 
 ## Installation
 
-Install the required `pymobiledevice3` library using `pip`:
+Install or update the required `pymobiledevice3` library using `pip`:
 
 ```bash
-pip install pymobiledevice3
+python -m pip install -U pymobiledevice3
 ```
 
 ## Usage
@@ -44,9 +44,10 @@ python iOS_16_Enable_developer_mode.py
 2. **Device Discovery**: The script will check for connected iOS devices.
    - If one device is found, it will display its name, model, iOS version, and UDID.
    - If multiple devices are found, it will prompt you to select the correct one.
-3. **Confirmation Prompt**: You will be asked if you want to proceed.
-4. **Automatic Reboot**: Upon confirmation, the script sends the Developer Mode enable command. **Your iOS device will automatically restart.**
-5. Search for "Developer Mode" in **Settings** > **Privacy & Security** > **Developer Mode** and enable it.
+3. **Status Check**: The script reads the Developer Mode status and stops if it is already on. If the device asks, unlock it and tap **Trust**.
+4. **Confirmation Prompt**: You will be asked if you want to proceed. Developer Mode reduces the security of the device, so use it only if you need it.
+5. **Automatic Restart**: The script sends the request once. **Your iOS device restarts.** Keep it connected. The script waits up to 5 minutes and confirms the prompt after the restart for you.
+6. **Result**: The script checks the status again. It reports success only if Developer Mode is on.
 
 ## Support the Project
 
